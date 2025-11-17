@@ -12,7 +12,7 @@ from collections import deque
 from dotenv import load_dotenv
 
 from PIL import Image
-from flask import Flask, jsonify
+from flask import Flask, jsonify, Response, json
 from waitress import serve
 
 load_dotenv('.env')
@@ -25,8 +25,6 @@ class Settings:
 
     REDDIT_CLIENT_ID: Optional[str] = os.getenv("REDDIT_CLIENT_ID")
     REDDIT_CLIENT_SECRET: Optional[str] = os.getenv("REDDIT_CLIENT_SECRET")
-
-    IMAGEBAN_API_TOKEN: Optional[str] = os.getenv("IMAGEBAN_API_TOKEN")
 
     REDDIT_USER_AGENT: str = "HypeSniperFetcher/1.0"
     POSTS_PER_SUBREDDIT: int = 75
@@ -45,8 +43,9 @@ class Settings:
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(threadName)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
+    datefmt='%Y-%Y-%m-%d %H:%M:%S'
 )
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -83,41 +82,6 @@ class MemeFetcher:
             logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА: Не удалось подключиться к Reddit API: {e}")
             return None
 
-    def _upload_to_imageban(self, filepath: Path) -> Optional[str]:
-        if not self.settings.IMAGEBAN_API_TOKEN:
-            logger.error("Токен IMAGEBAN_API_TOKEN не найден в .env файле. Загрузка невозможна.")
-            return None
-
-        api_url = "https://api.imageban.ru/v1"
-        headers = {"Authorization": f"Bearer {self.settings.IMAGEBAN_API_TOKEN}"}
-
-        try:
-            with open(filepath, "rb") as f:
-                files = {"image": f}
-                response = requests.post(api_url, headers=headers, files=files, timeout=30)
-                response.raise_for_status()
-
-            data = response.json()
-
-            if data.get("success"):
-                image_url = data.get("data", {}).get("link")
-                if image_url:
-                    logger.info(f"Изображение успешно загружено на Imageban: {image_url}")
-                    return image_url
-                else:
-                    logger.warning("Imageban API вернул успех, но URL не найден в ответе.")
-                    return None
-            else:
-                error_msg = data.get("error", {}).get("message", "Неизвестная ошибка")
-                logger.warning(f"Ошибка загрузки на Imageban: {error_msg}")
-                return None
-        except requests.RequestException as e:
-            logger.error(f"Сетевая ошибка при загрузке на Imageban: {e}")
-            return None
-        except (IOError, Exception) as e:
-            logger.error(f"Ошибка файла или JSON при работе с Imageban: {e}")
-            return None
-
     def _process_post(self, post) -> Optional[Dict[str, Any]]:
         coin_name = self._clean_and_generate_name(post.title)
         if not coin_name or len(coin_name) < 4:
@@ -132,21 +96,17 @@ class MemeFetcher:
             if not self._download_image(post.url, temp_filepath): return None
             if not self._process_image_to_square(temp_filepath, final_filepath): return None
 
-            image_url = self._upload_to_imageban(final_filepath)
-
-            if not image_url:
-                return None
+            image_path = str(final_filepath.resolve())
 
             ticker = self._generate_ticker(coin_name)
             return {
                 "post_id": post.name,
                 "name": coin_name,
                 "ticker": ticker,
-                "avatar_path": image_url
+                "avatar_path": image_path  # Возвращаем полный локальный путь
             }
         finally:
             if temp_filepath.exists(): temp_filepath.unlink()
-            if final_filepath.exists(): final_filepath.unlink()
 
     def get_meme_from_cache(self) -> Optional[Dict[str, Any]]:
         meme_to_serve = None
@@ -287,6 +247,7 @@ class MemeFetcher:
             logger.warning(f"Ошибка обработки изображения {input_path}: {e}")
             return False
 
+
 def purge_all_data(settings: Settings):
     logger.info("Запуск полной очистки старых данных...")
     if settings.AVATAR_FOLDER.exists():
@@ -306,10 +267,48 @@ fetcher = MemeFetcher(settings)
 
 @app.route('/get_meme', methods=['GET'])
 def get_meme():
-    meme_to_serve = fetcher.get_meme_from_cache()
-    if not meme_to_serve:
+    meme_data = fetcher.get_meme_from_cache()
+
+    if not meme_data:
         return jsonify({"error": "Кэш пуст, ожидается пополнение..."}), 503
-    return jsonify(meme_to_serve)
+
+    filepath = Path(meme_data['avatar_path'])
+
+    try:
+        with open(filepath, 'rb') as f:
+            image_bytes = f.read()
+    except FileNotFoundError:
+        logger.error(f"Файл {filepath} для выдачи не найден на диске! Возможно, он был удален вручную.")
+        return jsonify({"error": "Файл мема не найден на диске, попробуйте запросить снова."}), 404
+
+    try:
+        os.remove(filepath)
+        logger.info(f"Файл {filepath.name} прочитан в память и УДАЛЕН с диска.")
+    except Exception as e:
+        logger.error(f"Не удалось удалить файл {filepath} после чтения: {e}")
+
+    metadata = {
+        "name": meme_data["name"],
+        "ticker": meme_data["ticker"],
+        "post_id": meme_data["post_id"]
+    }
+    metadata_json = json.dumps(metadata)
+
+    boundary = f'----WebKitFormBoundary{os.urandom(16).hex()}'
+
+    body = (
+       f'--{boundary}\r\n'
+       f'Content-Disposition: form-data; name="metadata"\r\n'
+       f'Content-Type: application/json\r\n\r\n'
+       f'{metadata_json}\r\n'
+       f'--{boundary}\r\n'
+       f'Content-Disposition: form-data; name="file"; filename="{filepath.name}"\r\n'
+       f'Content-Type: image/jpeg\r\n\r\n'
+   ).encode('utf-8') + image_bytes + f'\r\n--{boundary}--\r\n'.encode('utf-8')
+
+    response = Response(body, mimetype=f'multipart/form-data; boundary={boundary}')
+
+    return response
 
 
 @app.route('/status', methods=['GET'])
